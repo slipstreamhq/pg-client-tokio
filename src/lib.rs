@@ -63,6 +63,7 @@
 
 pub mod runtime;
 
+pub use pg_client_core::auth;
 pub use pg_client_core::error;
 pub use pg_client_core::row;
 pub use pg_client_core::types;
@@ -190,10 +191,18 @@ pub type TransactionBuilder<'a> = pg_client_core::TransactionBuilder<'a, TokioLo
 
 pub use crate::pool::{Pool, PoolConfig, PoolStatus, PooledClient};
 pub use crate::runtime::{LocalTaskHandle, TokioLocalRuntime, TokioSleep, TokioStream};
+#[cfg(feature = "cloud-auth")]
+pub use pg_client_core::{
+    AwsCredentials, DEFAULT_RDS_IAM_EXPIRES_SECS, OAuthToken, build_rds_iam_auth_token,
+    build_rds_iam_auth_token_at,
+};
+#[cfg(feature = "gssapi")]
+pub use pg_client_core::{GssapiConfig, GssapiCredentialsSource};
 #[cfg(feature = "rustls")]
 pub use pg_client_core::RustlsConnector;
 pub use pg_client_core::{
-    Column, Error, GenericClient, IsolationLevel, NoTls, Notification, NotificationEvent, Portal,
-    Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState, SslMode, SslNegotiation,
-    Statement, Tls, ToStatement,
+    AuthContext, Column, Error, GenericClient, IsolationLevel, NoTls, Notification,
+    NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, RequireAuth,
+    RequireAuthMethod, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState, SslMode,
+    SslNegotiation, Statement, Tls, ToStatement,
 };

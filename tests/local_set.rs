@@ -409,3 +409,72 @@ async fn unix_domain_socket_connect_and_query() {
     server.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn require_auth_and_oauthbearer_work_over_tcp_in_local_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        // Conn 1: offers trust auth (AuthenticationOk) — client with require_auth=oauth rejects it.
+        let (s1, _) = listener.accept().await.unwrap();
+        let _ = serve_pg_conn(s1, 1, 2).await;
+
+        // Conn 2: offers SASL OAUTHBEARER, verifies RFC 7628 bearer token, then serves query.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        s2.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s2.read_exact(&mut startup).await.unwrap();
+
+        let mut sasl_body = 10i32.to_be_bytes().to_vec();
+        sasl_body.extend_from_slice(b"OAUTHBEARER\0\0");
+        s2.write_all(&framed(b'R', &sasl_body)).await.unwrap();
+        s2.flush().await.unwrap();
+
+        let mut tag = [0u8; 1];
+        s2.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'p');
+        s2.read_exact(&mut len_buf).await.unwrap();
+        let msg_len = i32::from_be_bytes(len_buf) as usize;
+        let mut resp = vec![0u8; msg_len.saturating_sub(4)];
+        s2.read_exact(&mut resp).await.unwrap();
+        assert!(
+            resp.windows(b"auth=Bearer tok-local-42".len())
+                .any(|w| w == b"auth=Bearer tok-local-42")
+        );
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(10, 20));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        s2.write_all(&hello).await.unwrap();
+        s2.flush().await.unwrap();
+
+        // Wait for clean close.
+        let mut drain = [0u8; 16];
+        let _ = s2.read(&mut drain).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let mut cfg: Config = format!(
+                "host=127.0.0.1 port={port} user=oidc_user sslmode=disable require_auth=oauth"
+            )
+            .parse()
+            .unwrap();
+            cfg.oauth_token_provider(|_| Ok(String::from("tok-local-42")));
+
+            // Conn 1 rejected because trust auth violates `require_auth=oauth`.
+            assert!(cfg.connect(NoTls).await.is_err());
+
+            // Conn 2 succeeds with PG 18 OAUTHBEARER.
+            let client = cfg.connect(NoTls).await.unwrap();
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+}

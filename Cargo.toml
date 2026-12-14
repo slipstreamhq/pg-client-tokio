@@ -1,6 +1,6 @@
 [package]
 name         = "pg-client-tokio"
-version      = "0.1.0"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.92"
 license      = "MIT OR Apache-2.0"
@@ -12,8 +12,10 @@ keywords     = ["postgres", "postgresql", "tokio", "database", "thread-per-core"
 categories   = ["asynchronous", "database", "network-programming"]
 
 [features]
-default = ["rustls"]
-rustls  = ["pg-client-core/rustls"]
+default    = ["rustls"]
+rustls     = ["pg-client-core/rustls"]
+gssapi     = ["pg-client-core/gssapi"]
+cloud-auth = ["pg-client-core/cloud-auth"]
 
 array-impls        = ["pg-client-core/array-impls"]
 derive             = ["pg-client-core/derive"]
@@ -39,7 +41,7 @@ with-uuid-1        = ["pg-client-core/with-uuid-1"]
 
 [dependencies]
 futures-io     = "0.3"
-pg-client-core = { version = "0.1.0", default-features = false }
+pg-client-core = { version = "0.2.0", default-features = false }
 socket2        = { version = "0.6", features = ["all"] }
 tokio          = { version = "1", features = ["net", "rt", "time"] }
 
