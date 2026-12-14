@@ -1,0 +1,411 @@
+//! End-to-end loopback tests for `pg-client-tokio` over `tokio::task::LocalSet`.
+
+use pg_client_core::PgRuntime;
+use pg_client_tokio::{
+    CancelToken, Config, Error, NoTls, Pool, PoolConfig, SimpleQueryMessage, TokioLocalRuntime,
+    connect,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::LocalSet;
+
+// ---- Minimal PostgreSQL v3 wire helpers ----
+
+fn framed(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn auth_ok() -> Vec<u8> {
+    framed(b'R', &0i32.to_be_bytes())
+}
+
+fn backend_key_data(pid: i32, secret: i32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&pid.to_be_bytes());
+    body.extend_from_slice(&secret.to_be_bytes());
+    framed(b'K', &body)
+}
+
+fn parameter_status(name: &str, value: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    body.extend_from_slice(value.as_bytes());
+    body.push(0);
+    framed(b'S', &body)
+}
+
+fn ready_for_query(status: u8) -> Vec<u8> {
+    framed(b'Z', &[status])
+}
+
+fn row_description_single_text(col_name: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&1i16.to_be_bytes()); // 1 column
+    body.extend_from_slice(col_name.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0i32.to_be_bytes()); // table oid
+    body.extend_from_slice(&0i16.to_be_bytes()); // column attr
+    body.extend_from_slice(&25i32.to_be_bytes()); // TEXT oid
+    body.extend_from_slice(&(-1i16).to_be_bytes()); // type size
+    body.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
+    body.extend_from_slice(&0i16.to_be_bytes()); // text format
+    framed(b'T', &body)
+}
+
+fn data_row_single_text(val: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&(val.len() as i32).to_be_bytes());
+    body.extend_from_slice(val.as_bytes());
+    framed(b'D', &body)
+}
+
+fn command_complete(tag: &str) -> Vec<u8> {
+    let mut body = tag.as_bytes().to_vec();
+    body.push(0);
+    framed(b'C', &body)
+}
+
+/// Serves PostgreSQL v3 startup (trust auth) and echoes any `SimpleQuery` SQL text back
+/// as a single-column text row. Returns `Some((pid, secret))` if the peer sent a
+/// `CancelRequest` instead of a startup packet.
+async fn serve_pg_conn<S>(
+    mut stream: S,
+    pid: i32,
+    secret: i32,
+) -> Option<(i32, i32)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).await.is_err() {
+        return None;
+    }
+    let len = i32::from_be_bytes(len_buf) as usize;
+    let mut rest = vec![0u8; len.saturating_sub(4)];
+    stream.read_exact(&mut rest).await.ok()?;
+
+    // CancelRequest: len=16, code=80877102 (0x04d2162e)
+    if rest.len() >= 12 && i32::from_be_bytes(rest[0..4].try_into().unwrap()) == 80_877_102 {
+        let cancel_pid = i32::from_be_bytes(rest[4..8].try_into().unwrap());
+        let cancel_secret = i32::from_be_bytes(rest[8..12].try_into().unwrap());
+        return Some((cancel_pid, cancel_secret));
+    }
+
+    // Complete startup with Trust auth.
+    let mut hello = Vec::new();
+    hello.extend_from_slice(&auth_ok());
+    hello.extend_from_slice(&parameter_status("server_version", "18.0"));
+    hello.extend_from_slice(&parameter_status("client_encoding", "UTF8"));
+    hello.extend_from_slice(&backend_key_data(pid, secret));
+    hello.extend_from_slice(&ready_for_query(b'I'));
+    stream.write_all(&hello).await.ok()?;
+    stream.flush().await.ok()?;
+
+    // Serve SimpleQuery (`Q`) messages until EOF or Terminate (`X`).
+    let mut tag = [0u8; 1];
+    loop {
+        if stream.read_exact(&mut tag).await.is_err() {
+            return None;
+        }
+        if stream.read_exact(&mut len_buf).await.is_err() {
+            return None;
+        }
+        let msg_len = i32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; msg_len.saturating_sub(4)];
+        if stream.read_exact(&mut payload).await.is_err() {
+            return None;
+        }
+        match tag[0] {
+            b'Q' => {
+                let sql = std::str::from_utf8(payload.strip_suffix(&[0]).unwrap_or(&payload))
+                    .unwrap_or("")
+                    .to_owned();
+                let mut reply = Vec::new();
+                reply.extend_from_slice(&row_description_single_text("echo"));
+                reply.extend_from_slice(&data_row_single_text(&sql));
+                reply.extend_from_slice(&command_complete("SELECT 1"));
+                reply.extend_from_slice(&ready_for_query(b'I'));
+                if stream.write_all(&reply).await.is_err() || stream.flush().await.is_err() {
+                    return None;
+                }
+            }
+            b'X' => return None,
+            _ => return None,
+        }
+    }
+}
+
+#[test]
+fn config_pool_config_cancel_token_and_error_are_send_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Config>();
+    assert_send_sync::<PoolConfig>();
+    assert_send_sync::<CancelToken>();
+    assert_send_sync::<Error>();
+}
+
+#[test]
+fn spawn_local_detached_outside_local_set_does_not_panic() {
+    TokioLocalRuntime.spawn_local_detached(async {});
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resolve_ip_literal_and_localhost() {
+    let v4 = TokioLocalRuntime.resolve("127.0.0.1", 5432).await.unwrap();
+    assert_eq!(v4, vec!["127.0.0.1:5432".parse().unwrap()]);
+
+    let v6 = TokioLocalRuntime.resolve("::1", 5432).await.unwrap();
+    assert_eq!(v6, vec!["[::1]:5432".parse().unwrap()]);
+
+    let local = TokioLocalRuntime.resolve("localhost", 5432).await.unwrap();
+    assert!(!local.is_empty());
+    assert!(local.iter().all(|a| a.port() == 5432));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tcp_connect_and_simple_query_in_local_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        serve_pg_conn(stream, 42, 99).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let conn_str = format!("host=127.0.0.1 port={port} user=postgres sslmode=disable");
+            let client = connect(&conn_str, NoTls).await.unwrap();
+
+            let msgs = client.simple_query("SELECT 'hello'").await.unwrap();
+            let row = msgs
+                .iter()
+                .find_map(|m| match m {
+                    SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap().to_owned()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row, "SELECT 'hello'");
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn same_tick_pipelined_queries_complete_in_fifo_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        serve_pg_conn(stream, 7, 13).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let conn_str = format!("host=127.0.0.1 port={port} user=postgres sslmode=disable");
+            let client = connect(&conn_str, NoTls).await.unwrap();
+
+            // Polled in the same tick via `tokio::join!`: pipelined over one connection
+            // with deferred coalesced flushing via `TokioLocalRuntime::defer`.
+            let (r1, r2, r3) = tokio::join!(
+                client.simple_query("SELECT 1"),
+                client.simple_query("SELECT 2"),
+                client.simple_query("SELECT 3"),
+            );
+
+            let extract = |msgs: Vec<SimpleQueryMessage>| {
+                msgs.into_iter()
+                    .find_map(|m| match m {
+                        SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap().to_owned()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(extract(r1.unwrap()), "SELECT 1");
+            assert_eq!(extract(r2.unwrap()), "SELECT 2");
+            assert_eq!(extract(r3.unwrap()), "SELECT 3");
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pool_reuses_connection_and_drop_cancels_cleaner() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = accepted.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        accepted_srv.fetch_add(1, Ordering::SeqCst);
+        serve_pg_conn(stream, 100, 200).await;
+    });
+
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1")
+        .port(port)
+        .user("postgres")
+        .ssl_mode(pg_client_tokio::SslMode::Disable);
+
+    let local = LocalSet::new();
+    let pool = Pool::new_in_local_set(PoolConfig::new(cfg).max_size(1), NoTls, &local).unwrap();
+
+    local
+        .run_until(async move {
+            {
+                let c1 = pool.get().await.unwrap();
+                let _ = c1.simple_query("SELECT 1").await.unwrap();
+            }
+            assert_eq!(pool.status().idle, 1);
+            {
+                let c2 = pool.get().await.unwrap();
+                let _ = c2.simple_query("SELECT 2").await.unwrap();
+            }
+            assert_eq!(pool.status().size, 1);
+            assert_eq!(pool.status().idle, 1);
+            drop(pool);
+        })
+        .await;
+
+    // `local.await` completes immediately ONLY if dropping `Pool` aborted its cleaner task.
+    tokio::time::timeout(Duration::from_secs(2), local)
+        .await
+        .expect("pool cleaner task should be cancelled when pool is dropped");
+
+    server.await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_token_sends_cancel_request_from_another_thread_without_local_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (s1, _) = listener.accept().await.unwrap();
+        let conn_task = tokio::spawn(async move { serve_pg_conn(s1, 1234, 5678).await });
+
+        let (s2, _) = listener.accept().await.unwrap();
+        let cancel = serve_pg_conn(s2, 0, 0).await;
+        let _ = tx.send(cancel);
+        let _ = conn_task.await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let conn_str = format!("host=127.0.0.1 port={port} user=postgres sslmode=disable");
+            let client = connect(&conn_str, NoTls).await.unwrap();
+            let token = client.cancel_token();
+
+            // Cancel from a completely separate OS thread and multi-threaded runtime
+            // with NO `LocalSet`.
+            let handle = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move { token.cancel_query().await })
+            });
+
+            handle.join().unwrap().unwrap();
+            let received = rx.await.unwrap();
+            assert_eq!(received, Some((1234, 5678)));
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn connect_timeout_uses_tokio_timer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Accept the socket and never reply so startup times out.
+    let _server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let mut cfg = Config::new();
+            cfg.host("127.0.0.1")
+                .port(port)
+                .user("postgres")
+                .ssl_mode(pg_client_tokio::SslMode::Disable)
+                .connect_timeout(Duration::from_millis(80));
+
+            let started = Instant::now();
+            let err = cfg.connect(NoTls).await.unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "connect timeout took too long: {:?} ({err})",
+                started.elapsed()
+            );
+        })
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn unix_domain_socket_connect_and_query() {
+    let dir = std::env::temp_dir().join(format!("pg-client-tokio-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join(".s.PGSQL.5432");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        serve_pg_conn(stream, 55, 66).await;
+    });
+
+    let dir_for_client = dir.clone();
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let mut cfg = Config::new();
+            cfg.host_path(&dir_for_client)
+                .port(5432)
+                .user("postgres")
+                .ssl_mode(pg_client_tokio::SslMode::Disable);
+            let client = cfg.connect(NoTls).await.unwrap();
+            let msgs = client.simple_query("SELECT 'unix'").await.unwrap();
+            let row = msgs
+                .iter()
+                .find_map(|m| match m {
+                    SimpleQueryMessage::Row(r) => Some(r.get(0).unwrap().to_owned()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row, "SELECT 'unix'");
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
