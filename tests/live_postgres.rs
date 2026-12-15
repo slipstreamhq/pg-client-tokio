@@ -447,3 +447,121 @@ async fn live_auto_tls_verify_full() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn live_session_transaction_and_query_timeouts() {
+    let Some(url) = live_url() else {
+        return;
+    };
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            // 1. Session-level startup timeouts applied in zero extra round trips.
+            let mut cfg: Config = url.parse().unwrap();
+            cfg.statement_timeout(Duration::from_millis(150))
+                .lock_timeout(Duration::from_millis(250))
+                .idle_in_transaction_session_timeout(Duration::from_secs(5))
+                .idle_session_timeout(Duration::from_secs(30));
+
+            let mut client = cfg.connect(NoTls).await.unwrap();
+            let st: String = client
+                .query_one_scalar("SHOW statement_timeout", &[])
+                .await
+                .unwrap();
+            let lt: String = client
+                .query_one_scalar("SHOW lock_timeout", &[])
+                .await
+                .unwrap();
+            let it: String = client
+                .query_one_scalar("SHOW idle_in_transaction_session_timeout", &[])
+                .await
+                .unwrap();
+            let is: String = client
+                .query_one_scalar("SHOW idle_session_timeout", &[])
+                .await
+                .unwrap();
+            assert_eq!(st, "150ms");
+            assert_eq!(lt, "250ms");
+            assert_eq!(it, "5s");
+            assert_eq!(is, "30s");
+
+            // Server-side statement_timeout aborts slow SQL with 57014.
+            let err = client.execute("SELECT pg_sleep(5)", &[]).await.unwrap_err();
+            assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "err={err}");
+
+            // Startup session timeouts survive DISCARD ALL!
+            client
+                .batch_execute("SET statement_timeout = '9s'")
+                .await
+                .unwrap();
+            client.batch_execute("DISCARD ALL").await.unwrap();
+            let st_after: String = client
+                .query_one_scalar("SHOW statement_timeout", &[])
+                .await
+                .unwrap();
+            assert_eq!(st_after, "150ms");
+
+            // 2. Per-transaction SET LOCAL timeouts revert automatically after rollback/commit.
+            {
+                let tx = client
+                    .build_transaction()
+                    .statement_timeout(Duration::from_millis(90))
+                    .lock_timeout(Duration::from_millis(75))
+                    .start()
+                    .await
+                    .unwrap();
+                let tx_st: String = tx
+                    .query_one("SHOW statement_timeout", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                let tx_lt: String = tx.query_one("SHOW lock_timeout", &[]).await.unwrap().get(0);
+                assert_eq!(tx_st, "90ms");
+                assert_eq!(tx_lt, "75ms");
+
+                let tx_err = tx.execute("SELECT pg_sleep(5)", &[]).await.unwrap_err();
+                assert_eq!(
+                    tx_err.code(),
+                    Some(&SqlState::QUERY_CANCELED),
+                    "err={tx_err}"
+                );
+                tx.rollback().await.unwrap();
+            }
+            let st_reverted: String = client
+                .query_one_scalar("SHOW statement_timeout", &[])
+                .await
+                .unwrap();
+            let lt_reverted: String = client
+                .query_one_scalar("SHOW lock_timeout", &[])
+                .await
+                .unwrap();
+            assert_eq!(st_reverted, "150ms");
+            assert_eq!(lt_reverted, "250ms");
+
+            // 3. Client-side `with_timeout` cancels backend promptly and leaves connection healthy.
+            let mut unlimited_cfg: Config = url.parse().unwrap();
+            unlimited_cfg.statement_timeout(Duration::ZERO);
+            let unlimited = unlimited_cfg.connect(NoTls).await.unwrap();
+
+            let started = Instant::now();
+            let err = unlimited
+                .with_timeout(
+                    Duration::from_millis(120),
+                    unlimited.execute("SELECT pg_sleep(10)", &[]),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.is_timeout(), "expected timeout error, got {err}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+
+            // Next query completes promptly because CancelRequest aborted pg_sleep(10) on PG 18.
+            let ok: i32 = unlimited.query_one_scalar("SELECT 42", &[]).await.unwrap();
+            assert_eq!(ok, 42);
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "subsequent query should not wait for pg_sleep(10)"
+            );
+        })
+        .await;
+}

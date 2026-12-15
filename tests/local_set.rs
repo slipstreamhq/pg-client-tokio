@@ -1134,3 +1134,73 @@ async fn pool_reset_on_return_runs_discard_all_and_discards_failing_resets() {
 
     server2.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn client_with_timeout_sends_best_effort_cancel_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        // Conn 1: complete startup, read the SimpleQuery, then stall until cancel arrives.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s1.read_exact(&mut startup).await.unwrap();
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(777, 999));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        s1.write_all(&hello).await.unwrap();
+        s1.flush().await.unwrap();
+
+        // Read the stalling SimpleQuery (`Q`).
+        let mut tag = [0u8; 1];
+        s1.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'Q');
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let qlen = i32::from_be_bytes(len_buf) as usize;
+        let mut qbody = vec![0u8; qlen.saturating_sub(4)];
+        s1.read_exact(&mut qbody).await.unwrap();
+
+        // Conn 2: expect the automatic CancelRequest(777, 999) fired by `with_timeout`.
+        let (s2, _) = listener.accept().await.unwrap();
+        let canceled = serve_pg_conn(s2, 0, 0).await;
+        let _ = cancel_tx.send(canceled);
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let client = connect(
+                &format!("host=127.0.0.1 port={port} user=postgres sslmode=disable"),
+                NoTls,
+            )
+            .await
+            .unwrap();
+
+            let err = client
+                .with_timeout(
+                    Duration::from_millis(60),
+                    client.simple_query("SELECT pg_sleep(60)"),
+                )
+                .await
+                .unwrap_err();
+            assert!(err.is_timeout(), "expected timeout error, got {err}");
+
+            // Drive the detached cancel task inside LocalSet until the server receives it.
+            let canceled = tokio::time::timeout(Duration::from_secs(2), cancel_rx)
+                .await
+                .expect("cancel request timed out")
+                .unwrap();
+            assert_eq!(canceled, Some((777, 999)));
+            drop(client);
+        })
+        .await;
+    drop(local);
+
+    server.await.unwrap();
+}
