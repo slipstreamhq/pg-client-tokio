@@ -85,7 +85,8 @@ pub mod binary_copy {
 pub mod config {
     pub use crate::Config;
     pub use pg_client_core::config::{
-        ChannelBinding, Host, LoadBalanceHosts, SslMode, SslNegotiation, TargetSessionAttrs,
+        ChannelBinding, GssEncMode, Host, LoadBalanceHosts, ReplicationMode, SslCertMode, SslMode,
+        SslNegotiation, SslProtocolVersion, TargetSessionAttrs,
     };
 }
 
@@ -219,10 +220,10 @@ pub use pg_client_core::{
 #[cfg(feature = "gssapi")]
 pub use pg_client_core::{GssapiConfig, GssapiCredentialsSource};
 #[cfg(feature = "rustls")]
-pub use pg_client_core::{RustlsConnector, RustlsConnectorBuilder};
+pub use pg_client_core::{AutoTls, RustlsConnector, RustlsConnectorBuilder};
 pub use pg_client_core::{
-    AuthContext, Column, Error, GenericClient, IsolationLevel, NoTls, Notification,
-    NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, RequireAuth,
-    RequireAuthMethod, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState, SslMode,
-    SslNegotiation, Statement, Tls, ToStatement,
+    AuthContext, Column, Error, GenericClient, GssEncMode, IsolationLevel, NoTls, Notification,
+    NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, ReplicationMode, RequireAuth,
+    RequireAuthMethod, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState,
+    SslCertMode, SslMode, SslNegotiation, SslProtocolVersion, Statement, Tls, ToStatement,
 };

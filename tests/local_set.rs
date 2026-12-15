@@ -700,3 +700,162 @@ async fn unnamed_statements_mode_uses_empty_statement_name_in_single_round_trip(
     // Statement name in the Parse message MUST be empty ("") — never a named `s0`.
     assert_eq!(rx.await.unwrap().as_deref(), Some(""));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn prefer_standby_picks_standby_on_pass1_and_falls_back_to_primary_on_pass2() {
+    async fn spawn_node(listener: TcpListener, in_hot_standby: &'static str, role: &'static str, max_accepts: usize) {
+        for _ in 0..max_accepts {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                continue;
+            }
+            let len = i32::from_be_bytes(len_buf) as usize;
+            let mut startup = vec![0u8; len.saturating_sub(4)];
+            if stream.read_exact(&mut startup).await.is_err() {
+                continue;
+            }
+            let mut hello = Vec::new();
+            hello.extend_from_slice(&auth_ok());
+            hello.extend_from_slice(&parameter_status("in_hot_standby", in_hot_standby));
+            hello.extend_from_slice(&parameter_status("server_role", role));
+            hello.extend_from_slice(&backend_key_data(1, 2));
+            hello.extend_from_slice(&ready_for_query(b'I'));
+            let _ = stream.write_all(&hello).await;
+            let _ = stream.flush().await;
+            let mut drain = [0u8; 16];
+            let _ = stream.read(&mut drain).await;
+        }
+    }
+
+    // Scenario 1: host1 is primary, host2 is standby -> prefer-standby picks host2 on pass 1.
+    let l_primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_primary = l_primary.local_addr().unwrap().port();
+    let l_standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_standby = l_standby.local_addr().unwrap().port();
+
+    let s1 = tokio::spawn(spawn_node(l_primary, "off", "primary-node", 1));
+    let s2 = tokio::spawn(spawn_node(l_standby, "on", "standby-node", 1));
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let url = format!(
+                "postgresql://postgres@127.0.0.1:{p_primary},127.0.0.1:{p_standby}/app?sslmode=disable&target_session_attrs=prefer-standby"
+            );
+            let client = connect(&url, NoTls).await.unwrap();
+            assert_eq!(client.parameter("server_role").as_deref(), Some("standby-node"));
+            drop(client);
+        })
+        .await;
+    s1.await.unwrap();
+    s2.await.unwrap();
+
+    // Scenario 2: only primary available -> pass 1 rejects primary, pass 2 falls back and connects.
+    let l_only_primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_only_primary = l_only_primary.local_addr().unwrap().port();
+    let s3 = tokio::spawn(spawn_node(l_only_primary, "off", "only-primary", 2));
+
+    let local2 = LocalSet::new();
+    local2
+        .run_until(async move {
+            let kv = format!(
+                "host=127.0.0.1 port={p_only_primary} user=postgres sslmode=disable target_session_attrs=prefer-standby"
+            );
+            let client = connect(&kv, NoTls).await.unwrap();
+            assert_eq!(client.parameter("server_role").as_deref(), Some("only-primary"));
+            drop(client);
+        })
+        .await;
+    s3.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn servicefile_and_pgpass_connect_end_to_end_in_local_set() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let dir = std::env::temp_dir().join(format!(
+        "pg_client_tokio_service_pgpass_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let passfile = dir.join(".pgpass");
+    std::fs::write(&passfile, format!("127.0.0.1:{port}:svc_db:svc_user:pgpass-pw\n")).unwrap();
+    std::fs::set_permissions(&passfile, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let servicefile = dir.join("pg_service.conf");
+    std::fs::write(
+        &servicefile,
+        format!(
+            "[prod]\nhost=127.0.0.1\nport={port}\ndbname=svc_db\nuser=svc_user\npassfile={}\nfallback_application_name=svc-app\nsslmode=disable\n",
+            passfile.display()
+        ),
+    )
+    .unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut startup).await.unwrap();
+        let startup_str = String::from_utf8_lossy(&startup).into_owned();
+
+        // Request cleartext password so client must load it from .pgpass.
+        stream
+            .write_all(&framed(b'R', &3i32.to_be_bytes()))
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+
+        let mut tag = [0u8; 1];
+        stream.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'p');
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let pw_len = i32::from_be_bytes(len_buf) as usize;
+        let mut pw_payload = vec![0u8; pw_len.saturating_sub(4)];
+        stream.read_exact(&mut pw_payload).await.unwrap();
+        let pw = String::from_utf8_lossy(&pw_payload)
+            .trim_end_matches('\0')
+            .to_owned();
+        let _ = tx.send((startup_str, pw));
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(1, 2));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        stream.write_all(&hello).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut drain = [0u8; 16];
+        let _ = stream.read(&mut drain).await;
+    });
+
+    let local = LocalSet::new();
+    let conn_str = format!(
+        "postgresql://?service=prod&servicefile={}",
+        servicefile.display()
+    );
+    local
+        .run_until(async move {
+            let client = connect(&conn_str, NoTls).await.unwrap();
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+    let (startup_str, pw) = rx.await.unwrap();
+    assert!(startup_str.contains("application_name\0svc-app\0"));
+    assert_eq!(pw, "pgpass-pw");
+
+    let _ = std::fs::remove_file(&passfile);
+    let _ = std::fs::remove_file(&servicefile);
+    let _ = std::fs::remove_dir(&dir);
+}
