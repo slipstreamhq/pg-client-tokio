@@ -101,6 +101,9 @@ pub mod pool {
     /// each shard, which then builds its own pool from it.
     pub type PoolConfig = pg_client_core::PoolConfig<TokioLocalRuntime>;
 
+    /// Async per-connection initialization hook for [`PoolConfig::on_connect`].
+    pub type OnConnectHook = pg_client_core::OnConnectHook<TokioLocalRuntime>;
+
     /// A connection checked out of a [`Pool`]. Dropping it returns the connection.
     pub type PooledClient = pg_client_core::PooledClient<TokioLocalRuntime>;
 
@@ -139,6 +142,23 @@ pub mod pool {
         /// returned client gives its connection back.
         pub async fn get(&self) -> Result<PooledClient, Error> {
             self.0.get().await
+        }
+
+        /// Pre-opens idle connections up to `count` (capped at `max_size`), running any
+        /// configured `on_connect_sql` / `on_connect` hooks on each.
+        pub async fn warm_up(&self, count: usize) -> Result<usize, Error> {
+            self.0.warm_up(count).await
+        }
+
+        /// Closes this pool, rejecting future checkouts, waking queued waiters with
+        /// `Error::closed()`, closing idle connections, and cancelling the cleaner task.
+        pub fn close(&self) {
+            self.0.close();
+        }
+
+        /// Reports whether [`close`](Self::close) has been called on this pool.
+        pub fn is_closed(&self) -> bool {
+            self.0.is_closed()
         }
 
         /// Returns a point-in-time view of this pool.
@@ -189,7 +209,7 @@ pub type Transaction<'a> = pg_client_core::Transaction<'a, TokioLocalRuntime>;
 /// A builder for database transactions.
 pub type TransactionBuilder<'a> = pg_client_core::TransactionBuilder<'a, TokioLocalRuntime>;
 
-pub use crate::pool::{Pool, PoolConfig, PoolStatus, PooledClient};
+pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolStatus, PooledClient};
 pub use crate::runtime::{LocalTaskHandle, TokioLocalRuntime, TokioSleep, TokioStream};
 #[cfg(feature = "cloud-auth")]
 pub use pg_client_core::{
@@ -199,7 +219,7 @@ pub use pg_client_core::{
 #[cfg(feature = "gssapi")]
 pub use pg_client_core::{GssapiConfig, GssapiCredentialsSource};
 #[cfg(feature = "rustls")]
-pub use pg_client_core::RustlsConnector;
+pub use pg_client_core::{RustlsConnector, RustlsConnectorBuilder};
 pub use pg_client_core::{
     AuthContext, Column, Error, GenericClient, IsolationLevel, NoTls, Notification,
     NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, RequireAuth,

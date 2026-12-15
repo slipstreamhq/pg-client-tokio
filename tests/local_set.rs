@@ -478,3 +478,225 @@ async fn require_auth_and_oauthbearer_work_over_tcp_in_local_set() {
 
     server.await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pool_on_connect_warm_up_and_close_wakes_waiters() {
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen_queries.clone();
+
+    let server = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let seen = seen_srv.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).await.unwrap();
+                let len = i32::from_be_bytes(len_buf) as usize;
+                let mut startup = vec![0u8; len.saturating_sub(4)];
+                stream.read_exact(&mut startup).await.unwrap();
+
+                let mut hello = Vec::new();
+                hello.extend_from_slice(&auth_ok());
+                hello.extend_from_slice(&backend_key_data(200 + idx, 300 + idx));
+                hello.extend_from_slice(&ready_for_query(b'I'));
+                stream.write_all(&hello).await.unwrap();
+                stream.flush().await.unwrap();
+
+                let mut tag = [0u8; 1];
+                loop {
+                    if stream.read_exact(&mut tag).await.is_err() {
+                        break;
+                    }
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let msg_len = i32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; msg_len.saturating_sub(4)];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    match tag[0] {
+                        b'Q' => {
+                            let sql = std::str::from_utf8(
+                                payload.strip_suffix(&[0]).unwrap_or(&payload),
+                            )
+                            .unwrap_or("")
+                            .to_owned();
+                            seen.lock().unwrap().push(sql);
+                            let mut reply = Vec::new();
+                            reply.extend_from_slice(&command_complete("SET"));
+                            reply.extend_from_slice(&ready_for_query(b'I'));
+                            if stream.write_all(&reply).await.is_err()
+                                || stream.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        b'X' => break,
+                        _ => break,
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    });
+
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1")
+        .port(port)
+        .user("postgres")
+        .ssl_mode(pg_client_tokio::SslMode::Disable);
+
+    let hook_runs = Arc::new(AtomicUsize::new(0));
+    let hook_runs_cb = hook_runs.clone();
+    let pool_cfg = PoolConfig::new(cfg)
+        .max_size(2)
+        .on_connect_sql("SET search_path = app")
+        .on_connect(move |client| {
+            let runs = hook_runs_cb.clone();
+            Box::pin(async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                client.batch_execute("SET statement_timeout = '5s'").await
+            })
+        });
+
+    let local = LocalSet::new();
+    let pool = Pool::new_in_local_set(pool_cfg, NoTls, &local).unwrap();
+
+    local
+        .run_until(async move {
+            assert!(!pool.is_closed());
+            let warmed = pool.warm_up(2).await.unwrap();
+            assert_eq!(warmed, 2);
+            assert_eq!(pool.status().size, 2);
+            assert_eq!(pool.status().idle, 2);
+            assert_eq!(hook_runs.load(Ordering::SeqCst), 2);
+
+            // Check out both connections so a third `get()` parks in the waiter queue.
+            let c1 = pool.get().await.unwrap();
+            let c2 = pool.get().await.unwrap();
+            let pool_waiter = pool.clone();
+            let waiter = tokio::task::spawn_local(async move { pool_waiter.get().await });
+            tokio::task::yield_now().await;
+            assert_eq!(pool.status().waiting, 1);
+
+            // Closing the pool immediately wakes queued waiters with `Error::closed()`.
+            pool.close();
+            assert!(pool.is_closed());
+            let waiter_err = waiter.await.unwrap().unwrap_err();
+            assert!(waiter_err.is_closed(), "expected closed error, got {waiter_err}");
+            assert!(pool.get().await.unwrap_err().is_closed());
+            assert!(pool.warm_up(1).await.unwrap_err().is_closed());
+
+            // Dropping checked-out clients closes them cleanly instead of returning to idle.
+            drop(c1);
+            drop(c2);
+            assert_eq!(pool.status().size, 0);
+            assert_eq!(pool.status().idle, 0);
+        })
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), local)
+        .await
+        .expect("LocalSet should exit cleanly after pool.close()");
+    server.await.unwrap();
+
+    let queries = seen_queries.lock().unwrap();
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|q| q.as_str() == "SET search_path = app")
+            .count(),
+        2
+    );
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|q| q.as_str() == "SET statement_timeout = '5s'")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unnamed_statements_mode_uses_empty_statement_name_in_single_round_trip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut startup).await.unwrap();
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(1, 2));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        stream.write_all(&hello).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Read Parse, Bind, Describe, Execute, Sync from single extended batch.
+        let mut parsed_stmt_name = None;
+        let mut tag = [0u8; 1];
+        loop {
+            stream.read_exact(&mut tag).await.unwrap();
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let msg_len = i32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; msg_len.saturating_sub(4)];
+            stream.read_exact(&mut payload).await.unwrap();
+            if tag[0] == b'P' {
+                let nul = payload.iter().position(|&b| b == 0).unwrap();
+                parsed_stmt_name = Some(String::from_utf8_lossy(&payload[..nul]).into_owned());
+            }
+            if tag[0] == b'S' {
+                break;
+            }
+        }
+        let _ = tx.send(parsed_stmt_name);
+
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&framed(b'1', &[])); // ParseComplete
+        reply.extend_from_slice(&framed(b'2', &[])); // BindComplete
+        reply.extend_from_slice(&row_description_single_text("v"));
+        reply.extend_from_slice(&data_row_single_text("pgbouncer-ok"));
+        reply.extend_from_slice(&command_complete("SELECT 1"));
+        reply.extend_from_slice(&ready_for_query(b'I'));
+        stream.write_all(&reply).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut drain = [0u8; 16];
+        let _ = stream.read(&mut drain).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let mut cfg = Config::new();
+            cfg.host("127.0.0.1")
+                .port(port)
+                .user("postgres")
+                .ssl_mode(pg_client_tokio::SslMode::Disable)
+                .unnamed_statements(true);
+            let client = cfg.connect(NoTls).await.unwrap();
+            let row = client.query_one("SELECT 'pgbouncer-ok'", &[]).await.unwrap();
+            let val: &str = row.get(0);
+            assert_eq!(val, "pgbouncer-ok");
+            drop(client);
+        })
+        .await;
+
+    server.await.unwrap();
+    // Statement name in the Parse message MUST be empty ("") — never a named `s0`.
+    assert_eq!(rx.await.unwrap().as_deref(), Some(""));
+}
