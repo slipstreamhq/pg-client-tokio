@@ -859,3 +859,270 @@ async fn servicefile_and_pgpass_connect_end_to_end_in_local_set() {
     let _ = std::fs::remove_file(&servicefile);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pool_test_before_acquire_discards_dead_idle_and_records_metrics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        // Connection 1: completes startup, then drops the socket as soon as `Sync` arrives
+        // (simulating a half-open dead connection caught by `test_before_acquire`).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s1.read_exact(&mut startup).await.unwrap();
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(1, 1));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        s1.write_all(&hello).await.unwrap();
+        s1.flush().await.unwrap();
+
+        let mut tag = [0u8; 1];
+        s1.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'S'); // Sync from check_connection()
+        s1.read_exact(&mut len_buf).await.unwrap();
+        drop(s1); // Abruptly close socket so check_connection() fails!
+
+        // Connection 2: healthy replacement connection; answers Sync with ReadyForQuery('I').
+        let (mut s2, _) = listener.accept().await.unwrap();
+        s2.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s2.read_exact(&mut startup).await.unwrap();
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(2, 2));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        s2.write_all(&hello).await.unwrap();
+        s2.flush().await.unwrap();
+
+        // Next checkout runs `check_connection()` (Sync) -> reply ReadyForQuery('I').
+        s2.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'S');
+        s2.read_exact(&mut len_buf).await.unwrap();
+        s2.write_all(&ready_for_query(b'I')).await.unwrap();
+        s2.flush().await.unwrap();
+
+        let mut drain = [0u8; 16];
+        let _ = s2.read(&mut drain).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let cfg: Config = format!("host=127.0.0.1 port={port} user=postgres sslmode=disable")
+                .parse()
+                .unwrap();
+            let pool = Pool::new(
+                PoolConfig::new(cfg)
+                    .max_size(2)
+                    .test_before_acquire(true),
+                NoTls,
+            )
+            .unwrap();
+
+            // Warm up Connection 1 into idle list.
+            assert_eq!(pool.warm_up(1).await.unwrap(), 1);
+            assert_eq!(pool.metrics().connections_opened, 1);
+
+            // First checkout tests Connection 1 -> fails -> transparently opens Connection 2.
+            let c = pool.get().await.unwrap();
+            let m = pool.metrics();
+            assert_eq!(m.health_check_failures, 1);
+            assert_eq!(m.connections_opened, 2);
+            assert_eq!(m.checkouts, 1);
+            assert_eq!(m.idle_hits, 0);
+            drop(c);
+
+            // Second checkout tests Connection 2 -> succeeds as idle hit!
+            let c2 = pool.get().await.unwrap();
+            let m2 = pool.metrics();
+            assert_eq!(m2.health_check_failures, 1);
+            assert_eq!(m2.connections_opened, 2);
+            assert_eq!(m2.checkouts, 2);
+            assert_eq!(m2.idle_hits, 1);
+            drop(c2);
+            pool.close();
+            // Yield once so detached close() sends Terminate before LocalSet drops.
+            tokio::task::yield_now().await;
+        })
+        .await;
+    drop(local);
+
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pool_reset_on_return_runs_discard_all_and_discards_failing_resets() {
+    // Part 1: healthy `reset_on_return(true)` sends `DISCARD ALL` and recovers connection to idle.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        stream.read_exact(&mut startup).await.unwrap();
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(1, 1));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        stream.write_all(&hello).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Expect SimpleQuery("DISCARD ALL") from background cleaner on return.
+        let mut tag = [0u8; 1];
+        stream.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'Q');
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let qlen = i32::from_be_bytes(len_buf) as usize;
+        let mut qpayload = vec![0u8; qlen.saturating_sub(4)];
+        stream.read_exact(&mut qpayload).await.unwrap();
+        let sql = String::from_utf8_lossy(&qpayload)
+            .trim_end_matches('\0')
+            .to_owned();
+        let _ = tx.send(sql);
+
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&command_complete("DISCARD ALL"));
+        resp.extend_from_slice(&ready_for_query(b'I'));
+        stream.write_all(&resp).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Second return will send another DISCARD ALL or Terminate on close; drain cleanly.
+        let mut drain = [0u8; 64];
+        let _ = stream.read(&mut drain).await;
+    });
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let cfg: Config = format!("host=127.0.0.1 port={port} user=postgres sslmode=disable")
+                .parse()
+                .unwrap();
+            let pool = Pool::new(
+                PoolConfig::new(cfg).max_size(1).reset_on_return(true),
+                NoTls,
+            )
+            .unwrap();
+
+            let c1 = pool.get().await.unwrap();
+            drop(c1);
+
+            // Second checkout waits for cleaner to finish DISCARD ALL, then reuses the same connection.
+            let c2 = pool.get().await.unwrap();
+            let m = pool.metrics();
+            assert_eq!(m.connections_opened, 1);
+            assert_eq!(m.dirty_returns, 1);
+            assert_eq!(m.dirty_recovered, 1);
+            assert_eq!(m.dirty_discarded, 0);
+            assert_eq!(m.idle_hits, 1);
+            drop(c2);
+            pool.close();
+            // Yield once so detached close() sends Terminate before LocalSet drops.
+            tokio::task::yield_now().await;
+        })
+        .await;
+    drop(local);
+
+    server.await.unwrap();
+    assert_eq!(rx.await.unwrap(), "DISCARD ALL");
+
+    // Part 2: `reset_on_return_sql` returning a Postgres ErrorResponse discards the connection.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let server2 = tokio::spawn(async move {
+        // Conn 1: answers reset query with ErrorResponse + ReadyForQuery('I') -> must be discarded!
+        let (mut s1, _) = listener2.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s1.read_exact(&mut startup).await.unwrap();
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&auth_ok());
+        hello.extend_from_slice(&backend_key_data(1, 1));
+        hello.extend_from_slice(&ready_for_query(b'I'));
+        s1.write_all(&hello).await.unwrap();
+        s1.flush().await.unwrap();
+
+        let mut tag = [0u8; 1];
+        s1.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'Q');
+        s1.read_exact(&mut len_buf).await.unwrap();
+        let qlen = i32::from_be_bytes(len_buf) as usize;
+        let mut qpayload = vec![0u8; qlen.saturating_sub(4)];
+        s1.read_exact(&mut qpayload).await.unwrap();
+
+        let mut err_body = Vec::new();
+        for (field, val) in [
+            (b'S', "ERROR"),
+            (b'V', "ERROR"),
+            (b'C', "42601"),
+            (b'M', "reset failed"),
+        ] {
+            err_body.push(field);
+            err_body.extend_from_slice(val.as_bytes());
+            err_body.push(0);
+        }
+        err_body.push(0);
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&framed(b'E', &err_body));
+        resp.extend_from_slice(&ready_for_query(b'I'));
+        s1.write_all(&resp).await.unwrap();
+        s1.flush().await.unwrap();
+
+        // Conn 2: fresh connection opened because Conn 1 was discarded after reset error.
+        let (mut s2, _) = listener2.accept().await.unwrap();
+        s2.read_exact(&mut len_buf).await.unwrap();
+        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut startup = vec![0u8; len.saturating_sub(4)];
+        s2.read_exact(&mut startup).await.unwrap();
+        let mut hello2 = Vec::new();
+        hello2.extend_from_slice(&auth_ok());
+        hello2.extend_from_slice(&backend_key_data(2, 2));
+        hello2.extend_from_slice(&ready_for_query(b'I'));
+        s2.write_all(&hello2).await.unwrap();
+        s2.flush().await.unwrap();
+
+        let mut drain = [0u8; 64];
+        let _ = s2.read(&mut drain).await;
+    });
+
+    let local2 = LocalSet::new();
+    local2
+        .run_until(async move {
+            let cfg: Config = format!("host=127.0.0.1 port={port2} user=postgres sslmode=disable")
+                .parse()
+                .unwrap();
+            let pool = Pool::new(
+                PoolConfig::new(cfg)
+                    .max_size(1)
+                    .reset_on_return_sql("RESET BROKEN"),
+                NoTls,
+            )
+            .unwrap();
+
+            let c1 = pool.get().await.unwrap();
+            drop(c1);
+
+            let c2 = pool.get().await.unwrap();
+            let m = pool.metrics();
+            assert_eq!(m.dirty_returns, 1);
+            assert_eq!(m.dirty_recovered, 0);
+            assert_eq!(m.dirty_discarded, 1);
+            assert_eq!(m.connections_opened, 2);
+            drop(c2);
+            pool.close();
+        })
+        .await;
+
+    server2.await.unwrap();
+}

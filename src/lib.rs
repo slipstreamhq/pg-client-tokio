@@ -96,7 +96,7 @@ pub mod pool {
     use crate::{Error, Tls};
     use tokio::task::LocalSet;
 
-    pub use pg_client_core::pool::PoolStatus;
+    pub use pg_client_core::pool::{PoolMetrics, PoolStatus};
 
     /// Settings for a [`Pool`]. `Send + Clone`, so one value can be handed to
     /// each shard, which then builds its own pool from it.
@@ -166,6 +166,11 @@ pub mod pool {
         pub fn status(&self) -> PoolStatus {
             self.0.status()
         }
+
+        /// Returns cumulative lifetime metrics for this pool.
+        pub fn metrics(&self) -> PoolMetrics {
+            self.0.metrics()
+        }
     }
 }
 
@@ -210,7 +215,7 @@ pub type Transaction<'a> = pg_client_core::Transaction<'a, TokioLocalRuntime>;
 /// A builder for database transactions.
 pub type TransactionBuilder<'a> = pg_client_core::TransactionBuilder<'a, TokioLocalRuntime>;
 
-pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolStatus, PooledClient};
+pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolMetrics, PoolStatus, PooledClient};
 pub use crate::runtime::{LocalTaskHandle, TokioLocalRuntime, TokioSleep, TokioStream};
 #[cfg(feature = "cloud-auth")]
 pub use pg_client_core::{
