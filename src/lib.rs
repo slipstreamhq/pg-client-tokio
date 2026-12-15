@@ -171,6 +171,39 @@ pub mod pool {
         pub fn metrics(&self) -> PoolMetrics {
             self.0.metrics()
         }
+
+        /// Borrows the underlying runtime-generic [`pg_client_core::Pool`].
+        #[inline]
+        pub fn as_core(&self) -> &pg_client_core::Pool<TokioLocalRuntime> {
+            &self.0
+        }
+
+        /// Unwraps the underlying runtime-generic [`pg_client_core::Pool`].
+        #[inline]
+        pub fn into_core(self) -> pg_client_core::Pool<TokioLocalRuntime> {
+            self.0
+        }
+    }
+
+    impl AsRef<pg_client_core::Pool<TokioLocalRuntime>> for Pool {
+        #[inline]
+        fn as_ref(&self) -> &pg_client_core::Pool<TokioLocalRuntime> {
+            &self.0
+        }
+    }
+
+    impl From<Pool> for pg_client_core::Pool<TokioLocalRuntime> {
+        #[inline]
+        fn from(pool: Pool) -> Self {
+            pool.0
+        }
+    }
+
+    impl From<pg_client_core::Pool<TokioLocalRuntime>> for Pool {
+        #[inline]
+        fn from(pool: pg_client_core::Pool<TokioLocalRuntime>) -> Self {
+            Self(pool)
+        }
     }
 }
 
