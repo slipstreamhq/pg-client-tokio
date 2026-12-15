@@ -77,11 +77,7 @@ fn command_complete(tag: &str) -> Vec<u8> {
 /// Serves PostgreSQL v3 startup (trust auth) and echoes any `SimpleQuery` SQL text back
 /// as a single-column text row. Returns `Some((pid, secret))` if the peer sent a
 /// `CancelRequest` instead of a startup packet.
-async fn serve_pg_conn<S>(
-    mut stream: S,
-    pid: i32,
-    secret: i32,
-) -> Option<(i32, i32)>
+async fn serve_pg_conn<S>(mut stream: S, pid: i32, secret: i32) -> Option<(i32, i32)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -522,11 +518,10 @@ async fn pool_on_connect_warm_up_and_close_wakes_waiters() {
                     }
                     match tag[0] {
                         b'Q' => {
-                            let sql = std::str::from_utf8(
-                                payload.strip_suffix(&[0]).unwrap_or(&payload),
-                            )
-                            .unwrap_or("")
-                            .to_owned();
+                            let sql =
+                                std::str::from_utf8(payload.strip_suffix(&[0]).unwrap_or(&payload))
+                                    .unwrap_or("")
+                                    .to_owned();
                             seen.lock().unwrap().push(sql);
                             let mut reply = Vec::new();
                             reply.extend_from_slice(&command_complete("SET"));
@@ -591,7 +586,10 @@ async fn pool_on_connect_warm_up_and_close_wakes_waiters() {
             pool.close();
             assert!(pool.is_closed());
             let waiter_err = waiter.await.unwrap().unwrap_err();
-            assert!(waiter_err.is_closed(), "expected closed error, got {waiter_err}");
+            assert!(
+                waiter_err.is_closed(),
+                "expected closed error, got {waiter_err}"
+            );
             assert!(pool.get().await.unwrap_err().is_closed());
             assert!(pool.warm_up(1).await.unwrap_err().is_closed());
 
@@ -689,7 +687,10 @@ async fn unnamed_statements_mode_uses_empty_statement_name_in_single_round_trip(
                 .ssl_mode(pg_client_tokio::SslMode::Disable)
                 .unnamed_statements(true);
             let client = cfg.connect(NoTls).await.unwrap();
-            let row = client.query_one("SELECT 'pgbouncer-ok'", &[]).await.unwrap();
+            let row = client
+                .query_one("SELECT 'pgbouncer-ok'", &[])
+                .await
+                .unwrap();
             let val: &str = row.get(0);
             assert_eq!(val, "pgbouncer-ok");
             drop(client);
@@ -703,7 +704,12 @@ async fn unnamed_statements_mode_uses_empty_statement_name_in_single_round_trip(
 
 #[tokio::test(flavor = "current_thread")]
 async fn prefer_standby_picks_standby_on_pass1_and_falls_back_to_primary_on_pass2() {
-    async fn spawn_node(listener: TcpListener, in_hot_standby: &'static str, role: &'static str, max_accepts: usize) {
+    async fn spawn_node(
+        listener: TcpListener,
+        in_hot_standby: &'static str,
+        role: &'static str,
+        max_accepts: usize,
+    ) {
         for _ in 0..max_accepts {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
@@ -787,7 +793,11 @@ async fn servicefile_and_pgpass_connect_end_to_end_in_local_set() {
     ));
     let _ = std::fs::create_dir_all(&dir);
     let passfile = dir.join(".pgpass");
-    std::fs::write(&passfile, format!("127.0.0.1:{port}:svc_db:svc_user:pgpass-pw\n")).unwrap();
+    std::fs::write(
+        &passfile,
+        format!("127.0.0.1:{port}:svc_db:svc_user:pgpass-pw\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&passfile, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let servicefile = dir.join("pg_service.conf");
@@ -918,9 +928,7 @@ async fn pool_test_before_acquire_discards_dead_idle_and_records_metrics() {
                 .parse()
                 .unwrap();
             let pool = Pool::new(
-                PoolConfig::new(cfg)
-                    .max_size(2)
-                    .test_before_acquire(true),
+                PoolConfig::new(cfg).max_size(2).test_before_acquire(true),
                 NoTls,
             )
             .unwrap();

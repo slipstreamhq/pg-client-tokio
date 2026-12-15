@@ -1,0 +1,151 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-lint:
+    name: Format, Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy feature matrix
+        run: |
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --no-default-features --no-deps
+          cargo doc --no-deps
+          cargo doc --all-features --no-deps
+
+  test:
+    name: Loopback Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (no default features)
+        run: cargo test --no-default-features
+
+      - name: Test (default features)
+        run: cargo test
+
+      - name: Test (all features)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --all-features
+
+  live-postgres:
+    name: Live PostgreSQL 18 Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start PostgreSQL 18 (plaintext + TLS)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/pg-certs" "$RUNNER_TEMP/pg-init"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 365 -sha256 \
+            -subj "/CN=pg-client-tokio CI CA" \
+            -keyout "$RUNNER_TEMP/pg-certs/ca.key" \
+            -out "$RUNNER_TEMP/pg-certs/ca.crt" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+            -keyout "$RUNNER_TEMP/pg-certs/server.key" \
+            -out "$RUNNER_TEMP/pg-certs/server.csr" 2>/dev/null
+          openssl x509 -req -days 365 -sha256 \
+            -in "$RUNNER_TEMP/pg-certs/server.csr" \
+            -CA "$RUNNER_TEMP/pg-certs/ca.crt" \
+            -CAkey "$RUNNER_TEMP/pg-certs/ca.key" -CAcreateserial \
+            -extfile <(printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n') \
+            -out "$RUNNER_TEMP/pg-certs/server.crt" 2>/dev/null
+          chmod -R a+rX "$RUNNER_TEMP/pg-certs"
+          chmod 0644 "$RUNNER_TEMP/pg-certs/server.key"
+          cat > "$RUNNER_TEMP/pg-init/01-tls.sh" <<'EOF'
+          #!/bin/bash
+          set -e
+          cp /certs/server.crt "$PGDATA/server.crt"
+          cp /certs/server.key "$PGDATA/server.key"
+          chmod 0600 "$PGDATA/server.key"
+          cat >> "$PGDATA/postgresql.conf" <<'PGCONF'
+          ssl = on
+          ssl_cert_file = 'server.crt'
+          ssl_key_file = 'server.key'
+          PGCONF
+          EOF
+          chmod +x "$RUNNER_TEMP/pg-init/01-tls.sh"
+          docker run -d --rm --name pg-client-tokio-ci \
+            -p 127.0.0.1:55432:5432 \
+            --tmpfs /var/lib/postgresql:rw,mode=0777 \
+            -v "$RUNNER_TEMP/pg-certs:/certs:ro" \
+            -v "$RUNNER_TEMP/pg-init/01-tls.sh:/docker-entrypoint-initdb.d/01-tls.sh:ro" \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=postgres \
+            docker.io/postgres:18
+          for i in $(seq 1 60); do
+            if docker exec pg-client-tokio-ci pg_isready -q -h 127.0.0.1 -U postgres; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs --tail 50 pg-client-tokio-ci >&2
+          exit 1
+
+      - name: Run live PostgreSQL 18 integration tests
+        shell: bash
+        env:
+          REQUIRE_LIVE_PG: "1"
+          PG_TEST_URL: "host=127.0.0.1 port=55432 user=postgres password=postgres dbname=postgres sslmode=disable"
+        run: |
+          PG_TEST_TLS_URL="host=localhost port=55432 user=postgres password=postgres dbname=postgres sslmode=verify-full sslrootcert=$RUNNER_TEMP/pg-certs/ca.crt" \
+            cargo test --test live_postgres --all-features
+
+      - name: Stop PostgreSQL 18 container
+        if: always()
+        run: docker rm -f pg-client-tokio-ci >/dev/null 2>&1 || true
+
+  msrv:
+    name: MSRV (1.92)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check MSRV
+        run: |
+          cargo check --no-default-features
+          cargo check --all-features

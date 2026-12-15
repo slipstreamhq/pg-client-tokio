@@ -47,4 +47,5 @@ socket2        = { version = "0.6", features = ["all"] }
 tokio          = { version = "1", features = ["net", "rt", "time"] }
 
 [dev-dependencies]
+futures-lite = "2.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

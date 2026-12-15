@@ -217,6 +217,14 @@ pub type TransactionBuilder<'a> = pg_client_core::TransactionBuilder<'a, TokioLo
 
 pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolMetrics, PoolStatus, PooledClient};
 pub use crate::runtime::{LocalTaskHandle, TokioLocalRuntime, TokioSleep, TokioStream};
+pub use pg_client_core::{
+    AuthContext, Column, Error, GenericClient, GssEncMode, IsolationLevel, NoTls, Notification,
+    NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, ReplicationMode, RequireAuth,
+    RequireAuthMethod, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState,
+    SslCertMode, SslMode, SslNegotiation, SslProtocolVersion, Statement, Tls, ToStatement,
+};
+#[cfg(feature = "rustls")]
+pub use pg_client_core::{AutoTls, RustlsConnector, RustlsConnectorBuilder};
 #[cfg(feature = "cloud-auth")]
 pub use pg_client_core::{
     AwsCredentials, DEFAULT_RDS_IAM_EXPIRES_SECS, OAuthToken, build_rds_iam_auth_token,
@@ -224,11 +232,3 @@ pub use pg_client_core::{
 };
 #[cfg(feature = "gssapi")]
 pub use pg_client_core::{GssapiConfig, GssapiCredentialsSource};
-#[cfg(feature = "rustls")]
-pub use pg_client_core::{AutoTls, RustlsConnector, RustlsConnectorBuilder};
-pub use pg_client_core::{
-    AuthContext, Column, Error, GenericClient, GssEncMode, IsolationLevel, NoTls, Notification,
-    NotificationEvent, OAuthTokenProvider, PasswordProvider, Portal, ReplicationMode, RequireAuth,
-    RequireAuthMethod, Row, SimpleColumn, SimpleQueryMessage, SimpleQueryRow, SqlState,
-    SslCertMode, SslMode, SslNegotiation, SslProtocolVersion, Statement, Tls, ToStatement,
-};
