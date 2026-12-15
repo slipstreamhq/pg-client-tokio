@@ -565,3 +565,113 @@ async fn live_session_transaction_and_query_timeouts() {
         })
         .await;
 }
+
+#[cfg(feature = "gssapi")]
+#[tokio::test]
+async fn live_mit_kdc_kerberos_interop() {
+    let Ok(port_str) = std::env::var("PG_INTEROP_AUTH_PORT") else {
+        return;
+    };
+    if port_str.trim().is_empty() {
+        return;
+    }
+    let port: u16 = port_str.parse().expect("valid PG_INTEROP_AUTH_PORT");
+    let kdc_addr = std::env::var("PG_INTEROP_KDC_ADDR").expect("PG_INTEROP_KDC_ADDR");
+    let realm = std::env::var("PG_INTEROP_REALM").expect("PG_INTEROP_REALM");
+    let krb5_conf = std::path::PathBuf::from(
+        std::env::var("PG_INTEROP_KRB5_CONF").expect("PG_INTEROP_KRB5_CONF"),
+    );
+    let alice_keytab = std::path::PathBuf::from(
+        std::env::var("PG_INTEROP_ALICE_KEYTAB").expect("PG_INTEROP_ALICE_KEYTAB"),
+    );
+    let alice_ccache = std::path::PathBuf::from(
+        std::env::var("PG_INTEROP_ALICE_CCACHE").expect("PG_INTEROP_ALICE_CCACHE"),
+    );
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let principal = format!("alice@{realm}");
+
+            let mut keytab_cfg: Config = format!(
+                "host=localhost hostaddr=127.0.0.1 port={port} dbname=postgres user=alice sslmode=disable require_auth=gss krbsrvname=postgres"
+            )
+            .parse()
+            .unwrap();
+            keytab_cfg.gssapi(
+                pg_client_tokio::GssapiConfig::keytab(&principal, &alice_keytab)
+                    .with_realm(&realm)
+                    .with_kdc(&kdc_addr)
+                    .with_krb5_conf(&krb5_conf),
+            );
+            let client = keytab_cfg
+                .connect(NoTls)
+                .await
+                .expect("tokio live Kerberos keytab connect");
+            let sys_user: Option<String> = client
+                .query_one_scalar("SELECT SYSTEM_USER", &[])
+                .await
+                .unwrap();
+            assert_eq!(sys_user.as_deref(), Some(format!("gss:{principal}").as_str()));
+
+            let mut ccache_cfg: Config = format!(
+                "host=localhost hostaddr=127.0.0.1 port={port} dbname=postgres user=alice sslmode=disable require_auth=gss"
+            )
+            .parse()
+            .unwrap();
+            ccache_cfg.gssapi(
+                pg_client_tokio::GssapiConfig::ccache(Some(alice_ccache))
+                    .with_realm(&realm)
+                    .with_kdc(&kdc_addr)
+                    .with_krb5_conf(&krb5_conf),
+            );
+            let ccache_client = ccache_cfg
+                .connect(NoTls)
+                .await
+                .expect("tokio live Kerberos ccache connect");
+            let v: i32 = ccache_client.query_one_scalar("SELECT 1", &[]).await.unwrap();
+            assert_eq!(v, 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn live_pg18_oauthbearer_interop() {
+    let Ok(port_str) = std::env::var("PG_INTEROP_AUTH_PORT") else {
+        return;
+    };
+    if port_str.trim().is_empty() {
+        return;
+    }
+    let port: u16 = port_str.parse().expect("valid PG_INTEROP_AUTH_PORT");
+
+    let local = LocalSet::new();
+    local
+        .run_until(async move {
+            let mut ok_cfg: Config = format!(
+                "host=localhost hostaddr=127.0.0.1 port={port} dbname=postgres user=oauth_user sslmode=disable require_auth=oauth"
+            )
+            .parse()
+            .unwrap();
+            ok_cfg.oauth_token_provider(|_| Ok("valid-oauth-token-alice".to_string()));
+            let client = ok_cfg
+                .connect(NoTls)
+                .await
+                .expect("tokio live PG 18 OAUTHBEARER connect");
+            let sys_user: Option<String> = client
+                .query_one_scalar("SELECT SYSTEM_USER", &[])
+                .await
+                .unwrap();
+            assert_eq!(sys_user.as_deref(), Some("oauth:oauth_user"));
+
+            let mut bad_cfg: Config = format!(
+                "host=localhost hostaddr=127.0.0.1 port={port} dbname=postgres user=oauth_user sslmode=disable require_auth=oauth"
+            )
+            .parse()
+            .unwrap();
+            bad_cfg.oauth_token_provider(|_| Ok("expired-token".to_string()));
+            let err = bad_cfg.connect(NoTls).await.unwrap_err();
+            assert!(err.as_db_error().is_some(), "err={err}");
+        })
+        .await;
+}
